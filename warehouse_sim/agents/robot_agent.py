@@ -151,9 +151,47 @@ class RobotAgent(mesa.Agent):
                     )
 
             elif payload.get("type") == "ASSIGNMENT":
-                task_info = SimpleNamespace(**payload["task"])
+                task_data = payload["task"].copy()
+
+                # Extract the planned route from the assignment message.
+                path = [tuple(pos) for pos in task_data.pop("path", [])]
+
+                # Reconstruct the task object expected by the robot.
+                task_info = SimpleNamespace(**task_data)
                 task_info.shelf_location = tuple(task_info.shelf_location)
-                accepted = self.receive_assignment(task_info)
+
+                # A duplicate delivery for the task already being executed is
+                # acknowledged even if the legacy payload has no route.
+                already_assigned = (
+                    self.current_task is not None
+                    and getattr(self.current_task, "task_id", None)
+                    == getattr(task_info, "task_id", None)
+                )
+
+                if already_assigned:
+                    # A duplicate delivery must not reset the existing route
+                    # or the robot's progress along that route.
+                    accepted = self.receive_assignment(task_info)
+                else:
+                    # Normal assignments carry a route from the Fleet Manager.
+                    # Older callers/tests may send a task without one; in that
+                    # case, calculate a route locally rather than accepting an
+                    # assignment with an empty path.
+                    if not path:
+                        planned_path = self.model.traffic_controller.request_route(
+                            self.robot_id,
+                            self.pos_tuple,
+                            task_info.shelf_location,
+                        )
+                        path = [tuple(pos) for pos in planned_path] if planned_path else []
+
+                    accepted = bool(path) and self.receive_assignment(task_info)
+                    if accepted:
+                        self.update_path(path)
+
+                # Never reset the path/progress for a duplicate assignment.
+
+                # Acknowledge acceptance or rejection through the message system.
                 self.model.communication.send(
                     sender=f"Robot-{self.robot_id}",
                     receiver="FleetManager",
@@ -179,8 +217,12 @@ class RobotAgent(mesa.Agent):
         # Check for low battery (unless already charging)
         if (
             self.battery < BATTERY_LOW_THRESHOLD
-            and self.status != "CHARGING"
-            and self.status != "FAILED"
+            and self.status not in (
+                "CHARGING",
+                "EN_ROUTE_TO_CHARGER",
+                "WAITING_FOR_CHARGER",
+                "FAILED",
+            )
         ):
             self._pre_charge_status = self.status
             self._pre_charge_task = self.current_task
@@ -199,10 +241,18 @@ class RobotAgent(mesa.Agent):
             self._charge_tick()
             return
 
+        if self.status == "WAITING_FOR_CHARGER":
+            return
+
         if self.status == "IDLE":
             return
 
-        if self.status in ("EN_ROUTE_TO_SHELF", "EN_ROUTE_TO_PACKING", "RETURNING"):
+        if self.status in (
+            "EN_ROUTE_TO_SHELF",
+            "EN_ROUTE_TO_PACKING",
+            "EN_ROUTE_TO_CHARGER",
+            "RETURNING",
+        ):
             self._follow_path()
             return
 
@@ -253,6 +303,14 @@ class RobotAgent(mesa.Agent):
         elif self.status == "EN_ROUTE_TO_PACKING":
             self.status = "DROPPING"
             self._action_timer = DROP_TICKS
+        elif self.status == "EN_ROUTE_TO_CHARGER":
+            # Start charging only after physically reaching the assigned dock.
+            if self._charging_dock and self.pos_tuple == self._charging_dock:
+                self.status = "CHARGING"
+                self.current_path = []
+                self.path_index = 0
+            else:
+                self.status = "WAITING_FOR_CHARGER"
         elif self.status == "RETURNING":
             self.status = "IDLE"
             self.current_path = []
@@ -306,14 +364,21 @@ class RobotAgent(mesa.Agent):
             self.path_index = 0
 
     def _initiate_charging(self) -> None:
-        """Request a charging dock from the Charging Agent."""
-        self.model.charging_agent.request_charge(self.robot_id, self.pos_tuple)
-        self.status = "CHARGING"
+        """Request a dock; travel there before entering the CHARGING state."""
+        # Do not send duplicate requests while assigned or already queued.
+        if (
+            self.robot_id not in self.model.charging_agent.robots_charging
+            and self.robot_id not in self.model.charging_agent.charge_queue
+        ):
+            self.model.charging_agent.request_charge(
+                self.robot_id, self.pos_tuple
+            )
 
-        # If we had an in-progress task, hand it off
+        # Hand off an interrupted task so it can be reassigned.
         if self.current_task and self._pre_charge_status in (
             "EN_ROUTE_TO_SHELF",
             "EN_ROUTE_TO_PACKING",
+            "PICKING",
         ):
             self.model.fleet_manager.handle_battery_handoff(self.robot_id)
             self.current_task = None

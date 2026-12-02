@@ -399,8 +399,14 @@ class FleetManagerAgent(mesa.Agent):
 
         raise ValueError(f"Unsupported allocation mode: {self.allocation_mode}")
 
-    def _assignment_payload(self, task: Any) -> Dict[str, Any]:
-        """Serialize the task fields needed by a robot over the message network."""
+    def _assignment_payload(
+        self, task: Any, path: Optional[List[Tuple[int, int]]] = None
+    ) -> Dict[str, Any]:
+        """Serialize task information and its planned route for a robot.
+
+        ``path`` is optional for backward compatibility with callers and tests
+        that construct assignment payloads without a precomputed route.
+        """
         return {
             "task_id": task.task_id,
             "sku": task.sku,
@@ -411,6 +417,7 @@ class FleetManagerAgent(mesa.Agent):
             "status": "IN_PROGRESS",
             "assigned_robot": getattr(task, "assigned_robot", -1),
             "shelf_location": tuple(task.shelf_location),
+            "path": [tuple(pos) for pos in (path or [])],
         }
 
     def _send_assignment(self, task_id: int) -> bool:
@@ -470,9 +477,27 @@ class FleetManagerAgent(mesa.Agent):
                 self._send_assignment(task_id)
 
     def _execute_assignment(self, robot_id: int, task: Any) -> None:
-        """Commit assignment, reserve inventory, and notify via CommunicationSystem."""
+        """Commit an assignment and send the planned route to the robot."""
+        robot_pos = self.robot_registry[robot_id]["pos"]
+
+        # Plan the route before committing the task to this robot.
+        path = self.model.traffic_controller.request_route(
+            robot_id,
+            robot_pos,
+            task.shelf_location,
+        )
+
+        # Keep the task pending if no feasible route can be found.
+        if not path:
+            self._add_pending_task(task)
+            return
+
         arrival_tick = getattr(task, "arrival_tick", self.model.current_tick)
-        self.task_wait_to_assignment_ticks.append(max(0, self.model.current_tick - arrival_tick))
+        self.task_wait_to_assignment_ticks.append(
+            max(0, self.model.current_tick - arrival_tick)
+        )
+
+        # Commit the assignment in the Fleet Manager's registry.
         self.robot_registry[robot_id]["status"] = "BUSY"
         self.robot_registry[robot_id]["workload"] += 1
         self.robot_registry[robot_id]["current_task"] = task.task_id
@@ -481,23 +506,20 @@ class FleetManagerAgent(mesa.Agent):
         task.status = "IN_PROGRESS"
         task.assigned_robot = robot_id
 
+        # Reserve the product shelf for this robot.
         self.model.inventory_agent.reserve(task.shelf_location, robot_id)
 
-        robot_pos = self.robot_registry[robot_id]["pos"]
-        self.model.traffic_controller.request_route(
-            robot_id, robot_pos, task.shelf_location
-        )
-
-        # No direct robot method call: assignment must travel over the network.
+        # Include the planned path in the message sent to the robot.
         self.pending_assignment_deliveries[task.task_id] = {
             "robot_id": robot_id,
             "task": task,
-            "task_payload": self._assignment_payload(task),
+            "task_payload": self._assignment_payload(task, path),
             "last_sent_tick": -self.assignment_retry_ticks,
             "attempts": 0,
             "created_tick": self.model.current_tick,
             "assignment_started_tick": self.model.current_tick,
         }
+
         self._send_assignment(task.task_id)
 
         self.model.log_message(
